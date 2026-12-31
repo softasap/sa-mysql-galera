@@ -1,0 +1,193 @@
+---
+# Verifies the wsrep machinery end to end.
+#  - package + version series per host (mysql_expected_series host var)
+#  - service running, wsrep_ready ON
+#  - cluster hosts (group galera_cluster): wsrep_cluster_size == 3 AND the
+#    GOLD replication proof - a row written on ubuntu2404-84a is read back
+#    (and asserted equal) on ubuntu2404-84b and ubuntu2404-84c
+#  - standalone hosts: cluster_size == 1 + local write/read round-trip
+#  - harden: no anonymous accounts; app_user can use the app database
+- name: Verify mysql-wsrep installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # role defaults are NOT loaded in the verify play - mirror them here
+    verify_mysql_service: "{{ 'mysqld' if ansible_os_family == 'RedHat' else 'mysql' }}"
+    verify_mysql_socket: "{{ '/var/lib/mysql/mysql.sock' if ansible_os_family == 'RedHat' else '/var/run/mysqld/mysqld.sock' }}"
+    verify_root_user: root
+    verify_root_password: "Devroot1!"
+  tasks:
+    - name: Verify | Report host under verification
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} series={{ mysql_expected_series }}
+          cluster={{ 'galera_cluster' in group_names }}
+
+    - name: Verify | Collect installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert mysql-wsrep server package present
+      ansible.builtin.assert:
+        that:
+          - "'mysql-wsrep-server' in ansible_facts.packages"
+        fail_msg: "mysql-wsrep-server is not installed"
+        success_msg: "mysql-wsrep-server is installed"
+
+    - name: Verify | Assert installed series matches the expected one
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.packages['mysql-wsrep-server'][0].version is match('^' ~ mysql_expected_series)
+        fail_msg: >-
+          installed {{ ansible_facts.packages['mysql-wsrep-server'][0].version }}
+          does not match expected series {{ mysql_expected_series }}
+        success_msg: "installed {{ ansible_facts.packages['mysql-wsrep-server'][0].version }} matches expected series {{ mysql_expected_series }}"
+
+    - name: Verify | Collect service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify | Assert wsrep server service running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services[(verify_mysql_service ~ '.service')].state == 'running'
+        fail_msg: "{{ verify_mysql_service }} service is not running"
+        success_msg: "{{ verify_mysql_service }} service is running"
+
+    - name: Verify | Query wsrep status
+      ansible.builtin.shell: |
+        mysql -u{{ verify_root_user }} -NBe "SHOW STATUS WHERE Variable_name IN ('wsrep_ready','wsrep_cluster_size','wsrep_cluster_status')"
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ verify_root_password }}"
+      register: mysql_wsrep_status
+      changed_when: false
+
+    - name: Verify | Assert wsrep_ready is ON
+      ansible.builtin.assert:
+        that:
+          - mysql_wsrep_status.stdout is search('wsrep_ready\tON')
+        fail_msg: "wsrep_ready is not ON: {{ mysql_wsrep_status.stdout }}"
+        success_msg: "wsrep_ready is ON"
+
+    - name: Verify | Assert cluster size (3-node cluster hosts)
+      ansible.builtin.assert:
+        that:
+          - mysql_wsrep_status.stdout is search('wsrep_cluster_size\t3')
+        fail_msg: "expected wsrep_cluster_size 3 on cluster host, got: {{ mysql_wsrep_status.stdout }}"
+        success_msg: "wsrep_cluster_size is 3"
+      when: "'galera_cluster' in group_names"
+
+    - name: Verify | Assert cluster size (standalone hosts)
+      ansible.builtin.assert:
+        that:
+          - mysql_wsrep_status.stdout is search('wsrep_cluster_size\t1')
+        fail_msg: "expected wsrep_cluster_size 1 on standalone host, got: {{ mysql_wsrep_status.stdout }}"
+        success_msg: "wsrep_cluster_size is 1"
+      when: "'galera_cluster' not in group_names"
+
+    # --- GOLD: write on node a, read back on nodes b and c ---
+    - name: Verify | GOLD write a replication marker on the cluster writer
+      ansible.builtin.shell: |
+        mysql -u{{ verify_root_user }} -NBe "
+          CREATE DATABASE IF NOT EXISTS gold;
+          CREATE TABLE IF NOT EXISTS gold.gold_replication
+            (id INT PRIMARY KEY, payload VARCHAR(64));
+          REPLACE INTO gold.gold_replication VALUES (1, 'gold-from-a');"
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ verify_root_password }}"
+      changed_when: true
+      when: inventory_hostname == 'ubuntu2404-84a'
+
+    - name: Verify | GOLD read the marker back on the OTHER cluster nodes
+      ansible.builtin.shell: |
+        mysql -u{{ verify_root_user }} -NBe "SELECT payload FROM gold.gold_replication WHERE id = 1"
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ verify_root_password }}"
+      register: mysql_gold_readback
+      changed_when: false
+      until: mysql_gold_readback.stdout | trim == 'gold-from-a'
+      retries: 10
+      delay: 5
+      when:
+        - "'galera_cluster' in group_names"
+        - inventory_hostname != 'ubuntu2404-84a'
+
+    - name: Verify | GOLD assert replicated payload matches the writer
+      ansible.builtin.assert:
+        that:
+          - mysql_gold_readback.stdout | trim == 'gold-from-a'
+        fail_msg: "replication did not deliver the marker: {{ mysql_gold_readback.stdout }}"
+        success_msg: "replication proof: marker written on ubuntu2404-84a read back here"
+      when:
+        - "'galera_cluster' in group_names"
+        - inventory_hostname != 'ubuntu2404-84a'
+
+    # --- standalone hosts: local write/read round-trip (GOLD-light) ---
+    - name: Verify | GOLD local write + read-back on standalone hosts
+      ansible.builtin.shell: |
+        mysql -u{{ verify_root_user }} -NBe "
+          CREATE DATABASE IF NOT EXISTS gold;
+          CREATE TABLE IF NOT EXISTS gold.gold_replication
+            (id INT PRIMARY KEY, payload VARCHAR(64));
+          REPLACE INTO gold.gold_replication VALUES (1, 'gold-local-{{ inventory_hostname }}');
+          SELECT payload FROM gold.gold_replication WHERE id = 1;"
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ verify_root_password }}"
+      register: mysql_gold_local
+      changed_when: true
+      when: "'galera_cluster' not in group_names"
+
+    - name: Verify | GOLD assert local round-trip returned the payload
+      ansible.builtin.assert:
+        that:
+          - mysql_gold_local.stdout | trim == 'gold-local-' ~ inventory_hostname
+        fail_msg: "local write/read round-trip failed"
+        success_msg: "local write/read round-trip ok"
+      when: "'galera_cluster' not in group_names"
+
+    - name: Verify | Assert anonymous accounts are gone
+      ansible.builtin.shell: |
+        mysql -u{{ verify_root_user }} -NBe "SELECT COUNT(*) FROM mysql.user WHERE User = ''"
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ verify_root_password }}"
+      register: mysql_anonymous_count
+      changed_when: false
+
+    - name: Verify | Assert no anonymous accounts
+      ansible.builtin.assert:
+        that:
+          - mysql_anonymous_count.stdout | int == 0
+        fail_msg: "anonymous MySQL accounts remain"
+        success_msg: "no anonymous accounts"
+
+    - name: Verify | Connect to app database with app credentials (TCP)
+      ansible.builtin.command:
+        cmd: >-
+          mysql -u app_user -p'App1!pass' -h 127.0.0.1 -NBe
+          "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='app'"
+      register: mysql_app_login
+      changed_when: false
+
+    - name: Verify | Assert app user can use the app database
+      ansible.builtin.assert:
+        that:
+          - mysql_app_login.rc == 0
+        fail_msg: "app_user login or USE app failed"
+        success_msg: "app_user connects to app database"
+
+    - name: Verify | Report installed wsrep version
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: mysql-wsrep
+          {{ ansible_facts.packages['mysql-wsrep-server'][0].version }}
+          (expected series {{ mysql_expected_series }})

@@ -1,0 +1,14 @@
+# Codership Galera Cluster for MySQL repositories (EL)
+[mysql-wsrep-{{ mysql_wsrep_release }}]
+name=mysql-wsrep-{{ mysql_wsrep_release }}
+baseurl={{ galera_repo_base }}/mysql-wsrep-{{ mysql_wsrep_release }}/redhat/{{ ansible_distribution_major_version }}/x86_64
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-galeracluster
+
+[galera-4]
+name=galera-4
+baseurl={{ galera_repo_base }}/galera-4/redhat/{{ ansible_distribution_major_version }}/x86_64
+enabled=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-galeracluster
