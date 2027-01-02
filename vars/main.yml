@@ -1,2 +1,4 @@
 ---
-# vars file for sa-mysql-galera
+# internal facts, not user-facing
+galera_distro_dir: "{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}"
+galera_repo_base: "https://releases.galeracluster.com"

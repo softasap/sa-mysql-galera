@@ -1,38 +1,45 @@
 ---
-  - name: Configuration | install python mysql connector
-    pip: name=MySQL-python state=present
-    retries: 3
-    register: result
-    until: not result is failed
-    become: yes
-    tags:
-      - mysql
+# App-facing database/user management (legacy interface preserved).
+# mysql_user uses plugin + plugin_auth_string (NOT password): the password
+# param still routes to IDENTIFIED WITH mysql_native_password, which is
+# disabled/removed in mysql-wsrep 8.x (sa-mysql precedent).
 
-  - name: Configuration | Create databases
-    mysql_db:
-      name: "{{ item.name }}"
-      collation: "{{ item.collation | default('utf8_general_ci') }}"
-      encoding: "{{ item.encoding | default('utf8') }}"
-      state: present
-      login_host: "{{ mysql_host | default('localhost') }}"
-      login_user: "{{ mysql_root_user | default('root') }}"
-      login_password: "{{ mysql_root_password | default('devroot') }}"
-    with_items: "{{ mysql_databases | default([]) }}"
-    tags:
-      - mysql
+- name: CONFIG | Create databases
+  ansible.mysql.mysql_db:
+    name: "{{ item.name }}"
+    collation: "{{ item.collation | default('utf8mb4_general_ci') }}"
+    encoding: "{{ item.encoding | default('utf8mb4') }}"
+    state: present
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+  with_items: "{{ mysql_databases }}"
+  # cluster writes replicate: run once on the first node, not per-node
+  run_once: "{{ galera_is_cluster }}"
+  become: true
+  tags:
+    - mysql
 
-  - name: Configuration | Create users
-    mysql_user:
-      name: "{{ item.name }}"
-      host: "{{ item.host | default('localhost') }}"
-      password: "{{ item.password }}"
-      priv: "{{ item.priv | default('*.*:USAGE') }}"
-      state: "{{ item.state | default('present') }}"
-      append_privs: "{{ item.append_privs | default('no') }}"
-      login_host: "{{ mysql_host | default('localhost') }}"
-      login_user: "{{ mysql_root_user | default('root') }}"
-      login_password: "{{ mysql_root_password | default('devroot') }}"
-    with_items: "{{ mysql_users | default([]) }}"
-    no_log: true
-    tags:
-      - mysql
+- name: CONFIG | Create users
+  ansible.mysql.mysql_user:
+    name: "{{ item.name }}"
+    host: "{{ item.host | default('localhost') }}"
+    plugin: "{{ item.plugin | default('caching_sha2_password') }}"
+    plugin_auth_string: "{{ item.password }}"
+    # on_create: caching_sha2_password re-salts on every comparison, so
+    # re-running with the same plaintext always "changes" - set the
+    # password only when the account is created; re-runs manage privs.
+    update_password: "{{ item.update_password | default('on_create') }}"
+    priv: "{{ item.priv | default('*.*:USAGE') }}"
+    state: "{{ item.state | default('present') }}"
+    append_privs: "{{ item.append_privs | default(false) }}"
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+  with_items: "{{ mysql_users }}"
+  # cluster writes replicate: run once on the first node, not per-node
+  run_once: "{{ galera_is_cluster }}"
+  no_log: true
+  become: true
+  tags:
+    - mysql

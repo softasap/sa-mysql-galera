@@ -1,0 +1,97 @@
+---
+# Wires the wsrep cluster configuration. Ported from the legacy molecule
+# scaffolding (galera.cnf.j2) into the role: the legacy role only installed
+# machinery and left cluster wiring to hand-written my.cnf properties.
+# galera_cluster_address "" (default) renders gcomm:// - a standalone
+# wsrep node that auto-bootstraps on start.
+
+- name: GALERA | Install rsync for the rsync SST method
+  ansible.builtin.package:
+    name: rsync
+    state: present
+  when: galera_sst_method == 'rsync'
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Ensure ssl directory exists
+  ansible.builtin.file:
+    path: "{{ galera_ssl_dir }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: "0750"
+  when: galera_wsrep_ssl | bool
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Ensure EL my.cnf includes the config drop-in dir
+  # Oracle-style EL my.cnf is flat (no !includedir out of the box); without
+  # this the galera.cnf drop-in is silently ignored (wsrep_ready stays OFF).
+  ansible.builtin.lineinfile:
+    path: /etc/my.cnf
+    line: "!includedir /etc/my.cnf.d"
+    regexp: "^!includedir"
+    insertafter: EOF
+  notify: Restart mysql
+  when: ansible_os_family == "RedHat"
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Ensure the force-complain apparmor directory exists
+  ansible.builtin.file:
+    path: /etc/apparmor.d/force-complain
+    state: directory
+    mode: "0755"
+  when:
+    - ansible_os_family == "Debian"
+    - galera_cluster_address | length > 0
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Put the mysqld AppArmor profile in complain mode
+  # The shipped profile denies exec of the wsrep SST helper scripts
+  # (wsrepsys -> /usr/bin/dash, rsync SST): in enforce mode every
+  # joiner/donor aborts during SST (crash loop, AppArmor DENIED in dmesg).
+  ansible.builtin.file:
+    src: /etc/apparmor.d/usr.sbin.mysqld
+    dest: /etc/apparmor.d/force-complain/usr.sbin.mysqld
+    state: link
+  register: galera_apparmor_link
+  when:
+    - ansible_os_family == "Debian"
+    - galera_cluster_address | length > 0
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Reload the mysqld AppArmor policy
+  # noqa: no-handler - deliberately inline: joiners restart before any
+  # handler flush would run, so the policy must reload right here
+  ansible.builtin.command:
+    cmd: apparmor_parser -r /etc/apparmor.d/usr.sbin.mysqld
+  changed_when: true
+  when:
+    - galera_apparmor_link is changed
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Template wsrep cluster configuration
+  ansible.builtin.template:
+    src: galera.cnf.j2
+    dest: "{{ galera_config_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart mysql
+  become: true
+  tags:
+    - mysql

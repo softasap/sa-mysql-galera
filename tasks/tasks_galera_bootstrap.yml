@@ -1,0 +1,114 @@
+---
+# Bootstrap / join the wsrep cluster. Ported from the legacy molecule
+# converge (galera_new_cluster on the first node, restart+SST on the rest).
+# NOTE: the wsrep debs/rpms no longer ship galera_new_cluster; the universal
+# recipe is systemd's MYSQLD_OPTS (--wsrep-new-cluster), honored by both the
+# Debian and EL units (ExecStart=/usr/sbin/mysqld $MYSQLD_OPTS ...).
+# Hang-prone steps (SST donor pulls) are bounded with async/poll per the
+# migration guide - EXIT 124/143 here is a stall to diagnose, not retry.
+
+- name: GALERA | Check wsrep cluster state
+  # patient: after simultaneous restarts gcomm needs time to self-recover
+  # (pc.recovery); a still-disconnected size-0 after this window means the
+  # cluster genuinely needs (re)bootstrapping
+  ansible.builtin.shell: |
+    mysql --socket={{ mysql_socket }} -u{{ mysql_root_user }} \
+      -NBe "SHOW STATUS LIKE 'wsrep_cluster_size'"
+  args:
+    executable: /bin/bash
+  environment:
+    MYSQL_PWD: "{{ mysql_root_password }}"
+  register: galera_cluster_state
+  changed_when: false
+  failed_when: false
+  retries: 10
+  delay: 5
+  # wait for server AND a formed/joined cluster (rc != 0 or size 0 keeps
+  # retrying); exhausted retries fall through to the bootstrap decision
+  until: galera_cluster_state.stdout is search('wsrep_cluster_size\t[1-9]')
+  become: true
+  tags:
+    - mysql
+
+- name: GALERA | Report detected cluster size
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: wsrep_cluster_size=
+      {{ galera_cluster_state.stdout | default('unknown (server not ready)') }}
+
+- name: GALERA | Cluster needs initialization
+  when: galera_cluster_state.stdout is not search('wsrep_cluster_size\t[1-9]')
+  block:
+
+    - name: GALERA | Form the primary component on the bootstrap node
+      # stop, start with --wsrep-new-cluster, wait for Primary, then clear
+      # the flag so future restarts behave as normal joins.
+      # noqa: command-instead-of-module - set/unset-environment have no
+      # systemd module equivalent; the flag is required for bootstrap only.
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemctl stop {{ mysql_service_name }}
+        # after a partial-cluster crash the grastate may carry
+        # safe_to_bootstrap: 0 even though this is the designated bootstrap
+        # node (molecule matrix: cluster state is disposable) - force it
+        if grep -q 'safe_to_bootstrap: 0' /var/lib/mysql/grastate.dat 2>/dev/null; then
+          sed -i 's/safe_to_bootstrap: 0/safe_to_bootstrap: 1/' /var/lib/mysql/grastate.dat
+        fi
+        systemctl set-environment MYSQLD_OPTS="--wsrep-new-cluster"
+        systemctl start {{ mysql_service_name }}
+        for i in $(seq 1 60); do
+          state=$(mysql --socket={{ mysql_socket }} -u{{ mysql_root_user }} \
+            -NBe "SHOW STATUS LIKE 'wsrep_cluster_status'" 2>/dev/null | awk '{print $2}')
+          # wsrep_cluster_status reports exactly "Primary"
+          [ "$state" = "Primary" ] && exit 0
+          sleep 2
+        done
+        exit 1
+      args:
+        executable: /bin/bash
+      environment:
+        MYSQL_PWD: "{{ mysql_root_password }}"
+      changed_when: true
+      async: 600
+      poll: 15
+      when: galera_bootstrap_node | bool
+      become: true
+      tags:
+        - mysql
+
+    - name: GALERA | Clear the bootstrap flag for future restarts
+      ansible.builtin.command:
+        cmd: systemctl unset-environment MYSQLD_OPTS
+      changed_when: false
+      when: galera_bootstrap_node | bool
+      become: true
+      tags:
+        - mysql
+
+    - name: GALERA | Join the node to the existing cluster (SST may take a while)
+      ansible.builtin.systemd:
+        name: "{{ mysql_service_name }}"
+        state: restarted
+      async: 900
+      poll: 15
+      when: not (galera_bootstrap_node | bool)
+      become: true
+      tags:
+        - mysql
+
+- name: GALERA | Verify node joined a primary component
+  ansible.builtin.shell: |
+    mysql --socket={{ mysql_socket }} -u{{ mysql_root_user }} \
+      -NBe "SHOW STATUS LIKE 'wsrep_ready'"
+  args:
+    executable: /bin/bash
+  environment:
+    MYSQL_PWD: "{{ mysql_root_password }}"
+  register: galera_ready_state
+  changed_when: false
+  retries: 10
+  delay: 6
+  until: galera_ready_state.stdout is search('wsrep_ready\tON')
+  become: true
+  tags:
+    - mysql

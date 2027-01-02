@@ -1,0 +1,46 @@
+---
+# RULE: no play-level become (see default scenario converge).
+# Containers run systemd as PID 1 (safe cgroup-v2 wrapper): service
+# management stays fully enabled so the scenario exercises the same code
+# path as real hosts.
+- name: Converge
+  hosts: all
+
+  vars:
+    ansible_python_interpreter: auto
+
+  pre_tasks:
+    - name: Display role under test and expected wsrep series
+      ansible.builtin.debug:
+        msg: >-
+          role_under_test={{ role_under_test }}
+          mysql_expected_series={{ mysql_expected_series | default('8.4') }}
+
+    # geerlingguy images ship with empty/stale apt lists — refresh before the
+    # role installs packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test | default('role_under_test') }}"
+      vars:
+        mysql_wsrep_release: "{{ mysql_expected_series | default('8.4') }}"
+        galera_cluster_address: ""
+        mysql_databases:
+          - name: app
+        mysql_users:
+          - name: app_user
+            host: "%"
+            password: "App1!pass"
+            priv: "app.*:ALL"

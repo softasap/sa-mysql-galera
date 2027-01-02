@@ -1,0 +1,9 @@
+---
+# mysql-wsrep 8.x needs the renamed collection: community.mysql is a
+# redirect shim; ansible.mysql 5.2.1+ handles caching_sha2_password users
+# correctly (plugin + plugin_auth_string).
+collections:
+  - name: ansible.mysql
+    version: ">=5.2.1"
+  - name: community.mysql
+    version: ">=5.0.2"
