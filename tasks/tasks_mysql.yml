@@ -1,108 +1,293 @@
 ---
-  # Parameters:
-  #  mysql_root_password
+# Installs mysql-wsrep server + galera-4 provider from the Codership
+# repositories (apt deb822 on Debian/Ubuntu, yum repo on EL).
+# Live layout (probed 2026-12-29): suites ubuntu jammy+noble, debian
+# bookworm+bullseye, redhat 8+9; series mysql-wsrep-8.0 and mysql-wsrep-8.4.
+# NOTE: no trixie / ubuntu 26.04 suites exist upstream - see README matrix.
 
-  - name: MySQL | Check if is installed
-    command: test -x /usr/bin/mysql
-    when: ansible_system == "Linux"
-    register: mysql_present
-    ignore_errors: yes
-    tags:
-      - mysql
+- name: MYSQL | Check if server is already installed
+  ansible.builtin.command: test -x /usr/sbin/mysqld
+  register: mysql_present
+  changed_when: false
+  failed_when: false
+  tags:
+    - mysql
 
-  - name: MySQL | Add the GnuPG key for the Codership repository
-    apt_key:
-      keyserver: keyserver.ubuntu.com
-      id: BC19DDBA
-    retries: 3
-    register: result
-    until: not result is failed
-    become: yes
-    when: mysql_present is failed
-    tags:
-      - mysql
+- name: MYSQL | Configure Codership repositories (Debian family)
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_present.rc != 0
+  block:
 
-# Codership Repository (Galera Cluster for MySQL)
-  - name:  Codership Repository (Galera Cluster for MySQL)
-    apt_repository:
-      repo: >
-        deb http://releases.galeracluster.com/mysql-wsrep-{{ mysql_family }}/ubuntu
-        {{ ansible_distribution_release }} main
-      state: present
-      filename: galera
-    become: yes
-    when: mysql_present is failed
-    tags:
-      - mysql
+    - name: MYSQL | Install repo prerequisites
+      ansible.builtin.package:
+        name:
+          - gnupg
+          - ca-certificates
+          - python3-debian
+          # ansible debconf module shells out to debconf-get-selections;
+          # not every cloud image ships debconf-utils
+          - debconf-utils
+        state: present
+      retries: 3
+      delay: 10
+      register: result
+      until: result is not failed
+      become: true
 
-  - name:  Codership Repository (Galera Cluster for MySQL)
-    apt_repository:
-      repo: "deb http://releases.galeracluster.com/galera-3/ubuntu {{ ansible_distribution_release }} main"
-      state: present
-      filename: galera
-    become: yes
-    when: mysql_present is failed
-    tags:
-      - mysql
+    - name: MYSQL | Ensure apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      become: true
 
-  - name: MySQL | Preset root password
-    debconf:
-      name: "mysql-wsrep-server-{{ mysql_family }}"
-      question: "{{ item }}"
-      vtype: password
-      value: "{{ mysql_root_password }}"
-    with_items:
-      - mysql-server/root_password
-      - mysql-server/root_password_again
-    become: yes
-    tags:
-      - mysql
+    - name: MYSQL | Fetch Codership signing key
+      # force: true so a stale cached key gets refreshed
+      ansible.builtin.get_url:
+        url: "{{ galera_repo_base }}/GPG-KEY-galeracluster.com"
+        dest: /tmp/galeracluster.key
+        mode: "0644"
+        force: true
+      retries: 3
+      delay: 10
+      register: result
+      until: result is not failed
+      become: true
 
-  - name: MySQL | Set galera pinning
-    template: src="templates/galera.pref.j2" dest="/etc/apt/preferences.d/galera.pref"
-    become: yes
-    tags:
-      - mysql
+    - name: MYSQL | Dearmor Codership signing key
+      ansible.builtin.command:
+        cmd: gpg --dearmor -o /etc/apt/keyrings/galeracluster.gpg /tmp/galeracluster.key
+        creates: /etc/apt/keyrings/galeracluster.gpg
+      become: true
 
-  - name: MySQL | Install galera parts
-    apt: update-cache=yes force=yes state=present pkg="{{ item }}"
-    retries: 3
-    register: result
-    until: result is not failed
-    when: ansible_os_family == "Debian" and mysql_present is failed
-    with_items:
-      - galera-3
-      - galera-arbitrator-3
-    become: yes
-    tags:
-      - mysql
+    - name: MYSQL | Add mysql-wsrep repository (deb822)
+      ansible.builtin.deb822_repository:
+        name: galeracluster-mysql-wsrep
+        types: deb
+        uris: "{{ galera_repo_base }}/mysql-wsrep-{{ mysql_wsrep_release }}/{{ galera_distro_dir }}"
+        suites: "{{ ansible_distribution_release }}"
+        components: main
+        signed_by: /etc/apt/keyrings/galeracluster.gpg
+        enabled: true
+        state: present
+      register: mysql_wsrep_repo
+      become: true
 
-  - name: MySQL | Install mysql wrep parts
-    apt: update-cache=yes force=yes state=present pkg="{{ item }}"
-    retries: 3
-    register: result
-    until: result is not failed
-    when: ansible_os_family == "Debian" and mysql_present is failed
-    with_items:
-      - "mysql-wsrep-{{ mysql_family }}"
-    become: yes
-    tags:
-      - mysql
+    - name: MYSQL | Add galera-4 provider repository (deb822)
+      ansible.builtin.deb822_repository:
+        name: galeracluster-galera-4
+        types: deb
+        uris: "{{ galera_repo_base }}/galera-4/{{ galera_distro_dir }}"
+        suites: "{{ ansible_distribution_release }}"
+        components: main
+        signed_by: /etc/apt/keyrings/galeracluster.gpg
+        enabled: true
+        state: present
+      register: galera4_repo
+      become: true
 
-  - name: MySQL | install libmysqlclient-dev
-    apt: name=libmysqlclient-dev update_cache=yes state=present
-    retries: 3
-    register: result
-    until: result is not failed
-    when: ansible_os_family == "Debian" and mysql_present is failed
-    become: yes
-    tags:
-      - mysql
+- name: MYSQL | Refresh apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: "{{ 0 if (mysql_wsrep_repo is changed) or (galera4_repo is defined and galera4_repo is changed) else 86400 }}"
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_present.rc != 0
+  retries: 5
+  delay: 30
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
 
-  - name: MySQL | Leave in stopped state for later configuration
-    service: name=mysql state=stopped
-    when: docker_test is not defined
-    become: yes
-    tags:
-      - mysql
+- name: MYSQL | Preset root password (fresh installs only)
+  # wsrep debs define their OWN debconf questions (mysql-wsrep-server/root-pass,
+  # NOT the Oracle mysql-server/root_password pair). postinst consumes and
+  # clears them (db_set ... ""), so this must only run pre-install.
+  ansible.builtin.debconf:
+    name: "mysql-wsrep-server-{{ mysql_wsrep_release }}"
+    question: "{{ item }}"
+    vtype: password
+    value: "{{ mysql_root_password }}"
+  loop:
+    - mysql-wsrep-server/root-pass
+    - mysql-wsrep-server/re-root-pass
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_present.rc != 0
+  become: true
+  no_log: true
+  tags:
+    - mysql
 
+- name: MYSQL | Keep Codership repository preferred
+  ansible.builtin.template:
+    src: galera.pref.j2
+    dest: /etc/apt/preferences.d/galera.pref
+    mode: "0644"
+  when: ansible_os_family == "Debian"
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Configure Codership repositories (EL family)
+  when:
+    - ansible_os_family == "RedHat"
+    - mysql_present.rc != 0
+  block:
+
+    - name: MYSQL | Install repo prerequisites
+      ansible.builtin.package:
+        name:
+          - ca-certificates
+        state: present
+      retries: 3
+      delay: 10
+      register: result
+      until: result is not failed
+      become: true
+
+    - name: MYSQL | Ensure rpm-gpg directory exists
+      ansible.builtin.file:
+        path: /etc/pki/rpm-gpg
+        state: directory
+        mode: "0755"
+      become: true
+
+    - name: MYSQL | Fetch Codership signing key (rpm)
+      ansible.builtin.get_url:
+        url: "{{ galera_repo_base }}/GPG-KEY-galeracluster.com"
+        dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-galeracluster
+        mode: "0644"
+        force: true
+      retries: 3
+      delay: 10
+      register: result
+      until: result is not failed
+      become: true
+
+    - name: MYSQL | Install Codership yum repositories
+      ansible.builtin.template:
+        src: galera.repo.j2
+        dest: /etc/yum.repos.d/galera-mysql-wsrep.repo
+        mode: "0644"
+      become: true
+
+- name: MYSQL | Install galera provider parts
+  ansible.builtin.package:
+    name:
+      - galera-4
+    state: present
+  when: mysql_present.rc != 0
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Install galera arbitrator (deb-only, rpm repos omit it)
+  ansible.builtin.package:
+    name: galera-arbitrator-4
+    state: present
+  when:
+    - mysql_present.rc != 0
+    - ansible_os_family == "Debian"
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Install mysql-wsrep server
+  ansible.builtin.package:
+    name:
+      - "mysql-wsrep-{{ mysql_wsrep_release }}"
+      - libmysqlclient-dev
+    state: present
+  when:
+    - mysql_present.rc != 0
+    - ansible_os_family == "Debian"
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Install mysql-wsrep server (EL)
+  ansible.builtin.package:
+    name: "mysql-wsrep-{{ mysql_wsrep_release }}"
+    state: present
+  when:
+    - mysql_present.rc != 0
+    - ansible_os_family == "RedHat"
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Install python MySQL driver (needed by harden + db tasks)
+  ansible.builtin.package:
+    name: "{{ 'python3-PyMySQL' if ansible_os_family == 'RedHat' else 'python3-pymysql' }}"
+    state: present
+  retries: 3
+  delay: 10
+  register: result
+  until: result is not failed
+  become: true
+  tags:
+    - mysql
+
+- name: MYSQL | Set root password from temporary password (EL, fresh installs)
+  # rpm postinst does not initialize; the first service start does, and
+  # writes a temporary root password to the log (sa-mysql precedent).
+  when:
+    - ansible_os_family == "RedHat"
+    - mysql_present.rc != 0
+  block:
+
+    - name: MYSQL | Start mysqld once to trigger datadir init
+      ansible.builtin.service:
+        name: "{{ mysql_service_name }}"
+        state: started
+      become: true
+
+    - name: MYSQL | Extract temporary root password from init log
+      ansible.builtin.shell: |
+        set -o pipefail
+        grep 'temporary password' /var/log/mysqld.log | tail -1 | awk '{print $NF}'
+      args:
+        executable: /bin/bash
+      register: mysql_temp_password
+      changed_when: false
+      become: true
+
+    - name: MYSQL | Apply configured root password
+      ansible.builtin.command:
+        cmd: >-
+          mysql -uroot -p'{{ mysql_temp_password.stdout }}'
+          --connect-expired-password
+          -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}'"
+      changed_when: true
+      no_log: true
+      become: true
+      when: mysql_temp_password.stdout | length > 0
+
+- name: MYSQL | Leave service running for cluster configuration
+  ansible.builtin.service:
+    name: "{{ mysql_service_name }}"
+    state: started
+    enabled: true
+  become: true
+  tags:
+    - mysql

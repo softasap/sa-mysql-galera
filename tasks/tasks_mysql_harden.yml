@@ -1,35 +1,67 @@
 ---
-  - name: MySQL Hardening | Install dependency
-    apt: pkg="expect" state="present"
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    tags:
-      - mysql
+# Hardening ported from the legacy expect-driven secure_mysql_bash flow to
+# idempotent SQL (same steps: anonymous users, remote root, test database).
+# The legacy templates/harden/*.j2 scripts were removed with their logic
+# preserved here.
 
-  - block:
-      - name: Template hardening script (1/2)
-        template:
-          src: "{{ role_dir }}/templates/harden/secure_mysql_bash.sh.j2"
-          dest: "~/secure_mysql_bash.sh"
-          mode: "0750"
-        tags:
-          - mysql
+- name: MYSQL HARDEN | Remove anonymous accounts
+  ansible.mysql.mysql_query:
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+    query:
+      - DELETE FROM mysql.user WHERE User = ''
+  become: true
+  no_log: true
+  tags:
+    - mysql
 
-      # - name: Template hardening script (2/2)
-      #   template: src="{{ role_dir }}/templates/harden/secure_mysql.expect.j2" dest="~/secure_mysql.expect"
-      #   tags:
-      #     - mysql
+- name: MYSQL HARDEN | Forbid remote root logins
+  ansible.mysql.mysql_query:
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+    query:
+      - DELETE FROM mysql.user WHERE User = 'root'
+        AND Host NOT IN ('localhost', '127.0.0.1', '::1')
+  become: true
+  no_log: true
+  tags:
+    - mysql
 
-      - name: execute hardening script (bash)
-        command: ~/secure_mysql_bash.sh
-        tags:
-          - mysql
+- name: MYSQL HARDEN | Drop the test database
+  # mysql_db state=absent is idempotent (mysql_query DROP IF EXISTS is not)
+  ansible.mysql.mysql_db:
+    name: test
+    state: absent
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+  become: true
+  no_log: true
+  tags:
+    - mysql
 
-    always:
-      - name: Cleanup hardening scripts
-        file: path="{{ item }}" state="absent"
-        with_items:
-          - "~/secure_mysql_bash.sh"
-          - "~/secure_mysql.expect"
+- name: MYSQL HARDEN | Drop test-database grants
+  ansible.mysql.mysql_query:
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+    query:
+      - DELETE FROM mysql.db WHERE Db LIKE 'test%'
+  become: true
+  no_log: true
+  tags:
+    - mysql
+
+- name: MYSQL HARDEN | Flush privileges
+  ansible.mysql.mysql_query:
+    login_unix_socket: "{{ mysql_socket }}"
+    login_user: "{{ mysql_root_user }}"
+    login_password: "{{ mysql_root_password }}"
+    query:
+      - FLUSH PRIVILEGES
+  become: true
+  no_log: true
+  tags:
+    - mysql

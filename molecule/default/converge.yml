@@ -1,0 +1,70 @@
+---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# Pre-tasks needing root (apt cache refresh) carry their own become: true,
+# which is NOT inherited by include_role.
+- name: Converge
+  hosts: all
+
+  pre_tasks:
+    - name: Display role under test and expected wsrep series
+      ansible.builtin.debug:
+        msg: >-
+          role_under_test={{ role_under_test }}
+          mysql_expected_series={{ mysql_expected_series | default('8.4') }}
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_host }}"
+
+    # fresh generic boxes (seen on generic/rocky9) self-reboot mid-run when
+    # converge collides with first-boot background activity. rc 124 = still
+    # running after 300s: FAIL — rc 127 (no cloud-init) passes.
+    - name: Wait for cloud-init to settle on freshly created boxes
+      ansible.builtin.shell: timeout 300 cloud-init status --wait
+      changed_when: false
+      register: cloud_init_settle
+      failed_when: cloud_init_settle.rc == 124
+
+    # cloud images ship months-old apt lists — refresh before the role
+    # installs packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+  tasks:
+    # Legacy logic ported from the old converge: cluster members are
+    # resolved from the live inventory (dhcp addresses) into a
+    # gcomm:// list instead of being hardcoded.
+    - name: Resolve galera cluster member addresses
+      # sorted-first IPv4 per host: deterministic across runs (see role
+      # defaults - ansible_default_ipv4 flaps on dual-homed vagrant boxes)
+      ansible.builtin.set_fact:
+        galera_nodes: >-
+          {{ groups['galera_cluster']
+             | map('extract', hostvars, 'ansible_all_ipv4_addresses')
+             | map('sort') | map('first') | join(',') }}
+      when: "'galera_cluster' in group_names"
+
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        mysql_wsrep_release: "{{ mysql_expected_series | default('8.4') }}"
+        # bare address list - the role template adds the gcomm:// scheme
+        galera_cluster_address: "{{ galera_nodes | default('') }}"
+        mysql_databases:
+          - name: app
+        mysql_users:
+          - name: app_user
+            host: "%"
+            password: "App1!pass"
+            priv: "app.*:ALL"

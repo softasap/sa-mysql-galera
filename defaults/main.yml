@@ -1,12 +1,52 @@
 ---
 # defaults file for sa-mysql-galera
 
-  role_dir: "{{role_path}}"
+role_dir: "{{ role_path }}"
 
-  option_harden_mysql: true
+option_harden_mysql: true
 
-  mysql_root_user: root
-  mysql_root_password: devroot
+mysql_root_user: root
+# option-file safe (no '#' or ';') and validate_password MEDIUM compliant
+mysql_root_password: "Devroot1!"
 
-  mysql_family: 5.7  # 5.5, 5.7
+# mysql-wsrep series selector: "8.4" (LTS, default) | "8.0".
+# Legacy mysql_family 5.5/5.6/5.7 repos remain published upstream but the
+# series are EOL - see README.
+mysql_wsrep_release: "8.4"
 
+# --- Galera cluster wiring ---
+# "" (default) = standalone wsrep node (cluster address gcomm://, auto-bootstrap).
+# For a multi-node cluster pass the comma-separated member list, e.g.
+#   galera_cluster_address: "gcomm://10.0.0.11,10.0.0.12,10.0.0.13"
+galera_cluster_name: "mysql_cluster"
+galera_cluster_address: ""
+galera_node_name: "{{ inventory_hostname }}"
+# deterministic on dual-homed boxes: both vagrant NICs carry an equal-metric
+# default route, so ansible_default_ipv4 flaps between runs (idempotence churn)
+galera_node_address: "{{ ansible_all_ipv4_addresses | sort | first }}"
+galera_sst_method: rsync
+galera_sst_auth: "root:{{ mysql_root_password }}"
+galera_buffer_pool_size: 256M
+# Optional wsrep SSL (certs must be provisioned into galera_ssl_dir first)
+galera_wsrep_ssl: false
+galera_ssl_dir: /etc/mysql/ssl
+# First cluster node (runs galera_new_cluster when the cluster is uninitialized)
+galera_bootstrap_node: false
+
+# --- install paths (verify against the real packages on EL) ---
+mysql_service_name: "{{ 'mysqld' if ansible_os_family == 'RedHat' else 'mysql' }}"
+mysql_socket: "{{ '/var/lib/mysql/mysql.sock' if ansible_os_family == 'RedHat' else '/var/run/mysqld/mysqld.sock' }}"
+galera_provider_path: "{{ '/usr/lib64/galera-4/libgalera_smm.so' if ansible_os_family == 'RedHat' else '/usr/lib/galera/libgalera_smm.so' }}"
+galera_config_path: "{{ '/etc/my.cnf.d/galera.cnf' if ansible_os_family == 'RedHat' else '/etc/mysql/conf.d/galera.cnf' }}"
+mysql_config_file: "{{ '/etc/my.cnf' if ansible_os_family == 'RedHat' else '/etc/mysql/my.cnf' }}"
+
+# app-facing database/user management (legacy interface preserved)
+mysql_databases: []
+mysql_users: []
+# multi-node cluster? then db/user management runs ONCE and replicates
+# to the peers (CREATE on two nodes races -> 1007 database exists)
+galera_is_cluster: "{{ (galera_cluster_address | default('')) is search(',') }}"
+
+# legacy my.cnf patching interface (lineinfile items: regexp/line/insertafter)
+mycnf_base_properties: []
+mycnf_extra_properties: []

@@ -1,0 +1,48 @@
+# Docker scenario (CI): safe systemd-in-container recipe, single-node wsrep
+# bootstrap x both published series. Codership has no ubuntu 26.04 suite and
+# geerlingguy rockylinux9 containers fail sudo PAM - hence ubuntu2404-only
+# (EL coverage lives in the libvirt default scenario; the full replication
+# proof lives on the 3-node ubuntu2404 cluster there).
+---
+dependency:
+  name: galaxy
+driver:
+  name: docker
+platforms:
+  - name: wsrep84
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    # Safe systemd-in-container recipe (cgroup v2) — see AGENTS.md, "Docker
+    # scenario: host isolation (root cause of host reboots)". NEVER bind
+    # /sys/fs/cgroup from the host and NEVER use cgroupns_mode: host: the
+    # bind exposes the host's live cgroup tree writable and containerized
+    # systemd can then kill host services (observed: host reboots). The
+    # wrapper mounts a FRESH cgroup2 inside the private cgroup namespace,
+    # rooted at this container's own scope — writes stay confined there.
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+  - name: wsrep80
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    # Safe systemd-in-container recipe — see wsrep84 comment above.
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+provisioner:
+  name: ansible
+  log: true
+  inventory:
+    host_vars:
+      wsrep84:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+      wsrep80:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.0"
+verifier:
+  name: ansible
+scenario:
+  name: docker

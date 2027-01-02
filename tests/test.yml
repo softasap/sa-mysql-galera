@@ -1,9 +1,10 @@
 ---
-- hosts: all
+# Legacy entry point - run with:
+#   ansible-playbook -e role_under_test=sa-mysql-galera tests/test.yml
+- name: Install and configure sa-mysql-galera
+  hosts: all
 
-  roles:
-    - {
-        role: "role_under_test",
-        docker_test: true
-      }
-
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"

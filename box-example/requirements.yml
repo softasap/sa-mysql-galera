@@ -1,2 +1,4 @@
-- src: softasap.sa-mysql-galera
-  name: sa-mysql-galera
+roles:
+  - name: softasap.sa-mysql-galera
+    src: https://github.com/softasap/sa-mysql-galera.git
+    version: master

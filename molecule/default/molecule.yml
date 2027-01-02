@@ -1,69 +1,135 @@
 ---
-dependency:
-  name: galaxy
+# libvirt (KVM/QEMU) acceptance matrix: supported-platform x mysql-wsrep series.
+# Codership publishes suites ONLY for ubuntu jammy+noble, debian
+# bookworm+bullseye, rhel 8+9 (probed live 2026-12-29) - no trixie, no
+# alpine builds, no ubuntu 26.04. Hence: debian12 (bookworm) instead of the
+# boilerplate debian13, no alpine319, and the docker scenario is ubuntu2404-only.
+#
+# Cluster platforms: ubuntu2404-84a/b/c form a REAL 3-node galera cluster
+# (this role's essence). All other platforms validate a standalone wsrep
+# bootstrap (wsrep_ready ON, cluster_size 1).
+#
+# 8 VMs - run with RuntimeMaxSec=5400s (sa-mongo precedent for 7+ VMs).
+# Run: MOLECULE_TEST_ROLE=sa-mysql-galera poetry run molecule test -s default
+role_name_check: 1
 driver:
   name: vagrant
   provider:
-    name: virtualbox
-# lint:
-#   name: yamllint
+    name: libvirt
+  provision: false
+  cachier: machine
+  parallel: false
+  default_box: 'cloud-image/ubuntu-24.04'
 platforms:
-   - name: db01
-     box: ubuntu/xenial64
-     interfaces:
-       - network_name: private_network
-         type: dhcp
-         auto_config: true
-     groups:
-       - db01
-   - name: db02
-     box: ubuntu/xenial64
-     interfaces:
-       - network_name: private_network
-         type: dhcp
-         auto_config: true
-     groups:
-       - db02
-   - name: db03
-     box: ubuntu/xenial64
-     interfaces:
-       - network_name: private_network
-         type: dhcp
-         auto_config: true
-     groups:
-       - db03
-
-  # - name: trusty
-  #   box: ubuntu/trusty64
-  #   # interfaces:
-  #   #   - network_name: public_network
-  #   #     type: dhcp
-  #   #     auto_config: true    
-  # - name: xenial
-  #   box: ubuntu/xenial64
-  # - name: bionic
-  #   box: ubuntu/bionic64
-    # interfaces:
-    #   - network_name: public_network
-    #     type: dhcp
-    #     auto_config: true
-  # - name: centos6
-  #   box: centos/6    
-  # - name: centos7
-  #   box: centos/7
-  # - name: fedora28
-  #   box: generic/fedora28
-  # - name: alpine
-  #   box: generic/alpine28
-
-    
+  - name: ubuntu2404-84a
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+    groups:
+      - galera_cluster
+      - db01
+  - name: ubuntu2404-84b
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+    groups:
+      - galera_cluster
+      - db02
+  - name: ubuntu2404-84c
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+    groups:
+      - galera_cluster
+      - db03
+  - name: ubuntu2404-80
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: debian12-84
+    box: debian/bookworm64
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: debian12-80
+    box: debian/bookworm64
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: rocky9-84
+    box: generic/rocky9
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: rocky9-80
+    box: generic/rocky9
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
 provisioner:
   name: ansible
-  # lint:
-  #   name: ansible-lint
+  log: true
+  inventory:
+    host_vars:
+      ubuntu2404-84a:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+        galera_bootstrap_node: true
+      ubuntu2404-84b:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+      ubuntu2404-84c:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+      ubuntu2404-80:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.0"
+      debian12-84:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+      debian12-80:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.0"
+      rocky9-84:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.4"
+      rocky9-80:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        mysql_expected_series: "8.0"
+  config_options:
+    defaults:
+      allow_world_readable_tmpfiles: true
+      callback_whitelist: profile_roles,profile_tasks,timer
+      ansible_python_interpreter: /usr/bin/python3
+verifier:
+  name: ansible
 scenario:
   name: default
-verifier:
-  name: testinfra
-  lint:
-    name: flake8
