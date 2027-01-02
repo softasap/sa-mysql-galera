@@ -1,7 +1,7 @@
 sa-mysql-galera
 ========
 
-[![CI](https://github.com/softasap/sa-mysql-galera/actions/workflows/ci.yml/badge.svg)](https://github.com/softasap/sa-mysql-galera/actions/workflows/ci.yml)
+[![Build Status](https://github.com/softasap/sa-mysql-galera/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-mysql-galera/actions?query=workflow%3ACI)
 
 mysql-wsrep (Galera Cluster for MySQL, Codership lineage) installer with wsrep clustering support.
 
